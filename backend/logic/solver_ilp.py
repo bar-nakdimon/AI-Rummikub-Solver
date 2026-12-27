@@ -1,5 +1,6 @@
-from dataclasses import dataclass, field
-from typing import List, Dict, Set, Optional
+from collections import Counter
+from dataclasses import dataclass
+from typing import List, Tuple
 from itertools import combinations
 import time
 
@@ -10,22 +11,22 @@ from backend.logic.models import Tile, TileSet, GameState
 
 ALL_COLORS = ["red", "blue", "yellow", "black"]
 MAX_JOKERS_IN_GAME = 2
+MAX_COPIES = 2
+# Any run of 6+ tiles can be split into runs of 3-5, so longer ones are not needed.
+MAX_NEW_RUN = 5
+# Playing one more tile always outweighs every "keep the board as it is" bonus.
+TILE_WEIGHT = 1000
 
 
-@dataclass
-class TileInstance:
-    id: str
-    tile: Tile
-    source: str  # "board" or "rack"
-
-
-@dataclass
+@dataclass(frozen=True)
 class CandidateSet:
-    id: str
-    tile_ids: List[str]
-    tiles: List[Tile]
-    joker_count: int = 0
-    joker_assignments: List[Dict] = field(default_factory=list)
+    """A legal set described by tile types, not by physical tiles."""
+    kind: str  # "run" or "group"
+    slots: Tuple[Tuple[int, str], ...]  # (value, color) of every position
+    jokers: Tuple[int, ...]  # positions in slots that are filled by a joker
+
+    def real_tiles(self) -> Counter:
+        return Counter(slot for i, slot in enumerate(self.slots) if i not in self.jokers)
 
 
 def solve_max_rack_tiles_ilp(game_state: GameState):
@@ -35,148 +36,117 @@ def solve_max_rack_tiles_ilp(game_state: GameState):
     rack_joker_count = count_jokers_in_rack(game_state)
     total_jokers_available = board_joker_count + rack_joker_count
 
+    def failure(message, solver_status, candidate_count=0):
+        return {
+            "status": "error",
+            "message": message,
+            "solver_status": solver_status,
+            "candidate_count": candidate_count,
+            "solve_time_seconds": round(time.time() - start_time, 4),
+            "tiles_used_count": 0,
+            "remaining_rack": game_state.rack,
+            "new_board": game_state.board,
+        }
+
     if total_jokers_available > MAX_JOKERS_IN_GAME:
-        return {
-            "status": "error",
-            "message": "Invalid input: Rummikub has at most 2 jokers",
-            "solver_status": "Invalid input",
-            "candidate_count": 0,
-            "solve_time_seconds": round(time.time() - start_time, 4),
-            "tiles_used_count": 0,
-            "remaining_rack": game_state.rack,
-            "new_board": game_state.board,
-        }
+        return failure("Invalid input: Rummikub has at most 2 jokers", "Invalid input")
 
-    tile_instances = build_real_tile_instances(game_state)
-    candidate_sets = generate_candidate_sets(tile_instances, total_jokers_available)
+    board_count = count_types(t for s in game_state.board for t in s.tiles)
+    rack_count = count_types(game_state.rack)
+    available = board_count + rack_count
 
-    if not candidate_sets:
-        return {
-            "status": "error",
-            "message": "No legal candidate sets found",
-            "solver_status": "No candidates",
-            "candidate_count": 0,
-            "solve_time_seconds": round(time.time() - start_time, 4),
-            "tiles_used_count": 0,
-            "remaining_rack": game_state.rack,
-            "new_board": game_state.board,
-        }
+    candidates = generate_candidate_sets(game_state, available, total_jokers_available)
+
+    if not candidates:
+        return failure("No legal candidate sets found", "No candidates")
 
     problem = pulp.LpProblem("Rummikub_Max_Rack_Tiles", pulp.LpMaximize)
 
-    x = {
-        candidate.id: pulp.LpVariable(candidate.id, cat="Binary")
-        for candidate in candidate_sets
-    }
+    # How many times each set is built (a set can appear twice).
+    x = [
+        pulp.LpVariable(f"set_{i}", lowBound=0, upBound=MAX_COPIES, cat="Integer")
+        for i in range(len(candidates))
+    ]
 
-    tile_by_id = {tile.id: tile for tile in tile_instances}
+    uses = {}
+    for i, candidate in enumerate(candidates):
+        for tile_type, amount in candidate.real_tiles().items():
+            uses.setdefault(tile_type, []).append(amount * x[i])
 
-    # Every real board tile must appear exactly once.
-    # Every real rack tile may appear at most once.
-    for tile in tile_instances:
-        containing_sets = [
-            candidate for candidate in candidate_sets
-            if tile.id in candidate.tile_ids
-        ]
+    # For every tile type: board copies must be used, rack copies may be used.
+    for index, tile_type in enumerate(sorted(available)):
+        used = pulp.lpSum(uses.get(tile_type, []))
+        problem += used >= board_count[tile_type], f"board_{index}"
+        problem += used <= available[tile_type], f"available_{index}"
 
-        if tile.source == "board":
-            problem += (
-                pulp.lpSum(x[candidate.id] for candidate in containing_sets) == 1,
-                f"board_tile_{tile.id}_must_be_used_once",
-            )
-        else:
-            problem += (
-                pulp.lpSum(x[candidate.id] for candidate in containing_sets) <= 1,
-                f"rack_tile_{tile.id}_used_at_most_once",
-            )
+    jokers_used = pulp.lpSum(len(c.jokers) * x[i] for i, c in enumerate(candidates))
+    problem += jokers_used >= board_joker_count, "all_board_jokers_must_be_used"
+    problem += jokers_used <= total_jokers_available, "cannot_use_more_jokers_than_available"
 
-    total_jokers_used = pulp.lpSum(
-        x[candidate.id] * candidate.joker_count
-        for candidate in candidate_sets
-    )
-
-    # Board jokers must stay on the board.
-    # Rack jokers may be used, but total jokers cannot exceed the real amount in the game.
-    problem += total_jokers_used >= board_joker_count, "all_board_jokers_must_be_used"
-    problem += total_jokers_used <= total_jokers_available, "cannot_use_more_jokers_than_available"
-
-    # Objective:
-    # maximize real rack tiles used + jokers used.
-    # Board jokers are a constant lower bound, so maximizing total_jokers_used also maximizes rack jokers used.
-    problem += pulp.lpSum(
-        x[candidate.id] * (
-            count_rack_real_tiles(candidate, tile_by_id) + candidate.joker_count
-        )
-        for candidate in candidate_sets
-    )
+    tiles_on_board = pulp.lpSum(len(c.slots) * x[i] for i, c in enumerate(candidates))
+    problem += TILE_WEIGHT * tiles_on_board + keep_board_bonus(problem, game_state, candidates, x)
 
     problem.solve(pulp.PULP_CBC_CMD(msg=False, timeLimit=3))
 
     solver_status = pulp.LpStatus[problem.status]
 
     if solver_status != "Optimal":
-        return {
-            "status": "error",
-            "message": f"No optimal solution found: {solver_status}",
-            "solver_status": solver_status,
-            "candidate_count": len(candidate_sets),
-            "solve_time_seconds": round(time.time() - start_time, 4),
-            "tiles_used_count": 0,
-            "remaining_rack": game_state.rack,
-            "new_board": game_state.board,
-        }
+        message = (
+            "Solver ran out of time before finding a solution"
+            if solver_status == "Not Solved"
+            else f"No optimal solution found: {solver_status}"
+        )
+        return failure(message, solver_status, len(candidates))
 
-    chosen_sets = [
+    chosen = [
         candidate
-        for candidate in candidate_sets
-        if pulp.value(x[candidate.id]) == 1
+        for i, candidate in enumerate(candidates)
+        for _ in range(round(x[i].value() or 0))
     ]
+    chosen = merge_new_runs(chosen, game_state)
 
-    used_rack_real_tile_ids: Set[str] = set()
     new_board = []
-    chosen_joker_assignments = []
-    used_joker_count = 0
+    joker_assignments = []
+    used = Counter()
 
-    for candidate in chosen_sets:
-        new_board.append(TileSet(tiles=sort_tiles(candidate.tiles)))
-        used_joker_count += candidate.joker_count
-        chosen_joker_assignments.extend(candidate.joker_assignments)
+    for candidate in chosen:
+        tiles = []
+        for position, (value, color) in enumerate(candidate.slots):
+            is_joker = position in candidate.jokers
+            tiles.append(Tile(value=value, color=color, is_joker=is_joker))
+            if is_joker:
+                joker_assignments.append(
+                    {"value": value, "color": color, "type": candidate.kind}
+                )
+        new_board.append(TileSet(tiles=sort_tiles(tiles)))
+        used += candidate.real_tiles()
 
-        for tile_id in candidate.tile_ids:
-            instance = tile_by_id[tile_id]
-            if instance.source == "rack":
-                used_rack_real_tile_ids.add(tile_id)
-
-    rack_jokers_used = max(0, used_joker_count - board_joker_count)
+    # Rack tiles that were not needed to cover the new board stay in the rack.
+    to_play = used - board_count
+    jokers_to_play = len(joker_assignments) - board_joker_count
+    tiles_used_count = sum(to_play.values()) + jokers_to_play
 
     remaining_rack = []
-
-    for tile_index, tile in enumerate(game_state.rack):
-        if tile.is_joker:
-            continue
-
-        tile_id = f"rack_{tile_index}"
-        if tile_id not in used_rack_real_tile_ids:
-            remaining_rack.append(tile)
-
-    rack_jokers_remaining = rack_joker_count - rack_jokers_used
     for tile in game_state.rack:
-        if tile.is_joker and rack_jokers_remaining > 0:
-            remaining_rack.append(tile)
-            rack_jokers_remaining -= 1
-
-    tiles_used_count = len(used_rack_real_tile_ids) + rack_jokers_used
+        if tile.is_joker:
+            if jokers_to_play > 0:
+                jokers_to_play -= 1
+                continue
+        elif to_play[(tile.value, tile.color.value)] > 0:
+            to_play[(tile.value, tile.color.value)] -= 1
+            continue
+        remaining_rack.append(tile)
 
     result = {
         "status": "success",
         "message": "ILP solved successfully",
         "solver_status": solver_status,
-        "candidate_count": len(candidate_sets),
+        "candidate_count": len(candidates),
         "solve_time_seconds": round(time.time() - start_time, 4),
         "tiles_used_count": tiles_used_count,
         "remaining_rack": remaining_rack,
         "new_board": new_board,
-        "joker_assignments": chosen_joker_assignments,
+        "joker_assignments": joker_assignments,
     }
 
     result["steps"] = explain_solution(game_state, result)
@@ -198,251 +168,113 @@ def count_jokers_in_rack(game_state: GameState) -> int:
     return sum(1 for tile in game_state.rack if tile.is_joker)
 
 
-def build_real_tile_instances(game_state: GameState) -> List[TileInstance]:
-    instances = []
-
-    for set_index, tile_set in enumerate(game_state.board):
-        for tile_index, tile in enumerate(tile_set.tiles):
-            if tile.is_joker:
-                continue
-
-            instances.append(
-                TileInstance(
-                    id=f"board_{set_index}_{tile_index}",
-                    tile=tile,
-                    source="board",
-                )
-            )
-
-    for tile_index, tile in enumerate(game_state.rack):
-        if tile.is_joker:
-            continue
-
-        instances.append(
-            TileInstance(
-                id=f"rack_{tile_index}",
-                tile=tile,
-                source="rack",
-            )
-        )
-
-    return instances
+def count_types(tiles) -> Counter:
+    return Counter((t.value, t.color.value) for t in tiles if not t.is_joker)
 
 
 def generate_candidate_sets(
-    tile_instances: List[TileInstance],
-    total_jokers_available: int,
+    game_state: GameState,
+    available: Counter,
+    max_jokers: int,
 ) -> List[CandidateSet]:
-    candidates = []
-    candidates.extend(generate_group_candidates(tile_instances, total_jokers_available))
-    candidates.extend(generate_run_candidates(tile_instances, total_jokers_available))
-    return candidates
+    candidates = {}
 
-
-def generate_group_candidates(
-    tile_instances: List[TileInstance],
-    total_jokers_available: int,
-) -> List[CandidateSet]:
-    candidates = []
-    counter = 0
-
-    by_value_color: Dict[tuple[int, str], List[TileInstance]] = {}
-
-    for instance in tile_instances:
-        key = (instance.tile.value, instance.tile.color.value)
-        by_value_color.setdefault(key, []).append(instance)
+    def add(kind, slots):
+        # Positions that have no real tile must be jokers.
+        missing = [i for i, slot in enumerate(slots) if not available[slot]]
+        if len(missing) > max_jokers:
+            return
+        others = [i for i in range(len(slots)) if i not in missing]
+        for extra in range(max_jokers - len(missing) + 1):
+            for chosen in combinations(others, extra):
+                jokers = tuple(sorted(missing + list(chosen)))
+                candidates[CandidateSet(kind, tuple(slots), jokers)] = None
 
     for value in range(1, 14):
-        for group_size in [3, 4]:
-            for target_colors in combinations(ALL_COLORS, group_size):
-                options_per_color = []
-
-                for color in target_colors:
-                    real_options = by_value_color.get((value, color), [])
-                    options = list(real_options)
-
-                    if total_jokers_available > 0:
-                        options.append(None)
-
-                    if not options:
-                        break
-
-                    options_per_color.append((color, options))
-
-                if len(options_per_color) != group_size:
-                    continue
-
-                option_lists = [options for _, options in options_per_color]
-
-                for combo in cartesian_product(option_lists):
-                    real_instances = [item for item in combo if item is not None]
-                    joker_count = sum(1 for item in combo if item is None)
-
-                    if joker_count > total_jokers_available:
-                        continue
-
-                    if joker_count == 0 and len(real_instances) != group_size:
-                        continue
-
-                    if not has_unique_tile_ids(real_instances):
-                        continue
-
-                    tiles = []
-                    tile_ids = []
-                    joker_assignments = []
-
-                    for index, selected in enumerate(combo):
-                        color = target_colors[index]
-
-                        if selected is None:
-                            joker_tile = Tile(
-                                value=value,
-                                color=color,
-                                is_joker=True,
-                            )
-                            tiles.append(joker_tile)
-                            joker_assignments.append(
-                                {
-                                    "value": value,
-                                    "color": color,
-                                    "type": "group",
-                                }
-                            )
-                        else:
-                            tiles.append(selected.tile)
-                            tile_ids.append(selected.id)
-
-                    candidates.append(
-                        CandidateSet(
-                            id=f"group_{counter}",
-                            tile_ids=tile_ids,
-                            tiles=tiles,
-                            joker_count=joker_count,
-                            joker_assignments=joker_assignments,
-                        )
-                    )
-                    counter += 1
-
-    return candidates
-
-
-def generate_run_candidates(
-    tile_instances: List[TileInstance],
-    total_jokers_available: int,
-) -> List[CandidateSet]:
-    candidates = []
-    counter = 0
-
-    by_color_value: Dict[tuple[str, int], List[TileInstance]] = {}
-
-    for instance in tile_instances:
-        key = (instance.tile.color.value, instance.tile.value)
-        by_color_value.setdefault(key, []).append(instance)
+        for size in (3, 4):
+            for colors in combinations(ALL_COLORS, size):
+                add("group", [(value, color) for color in colors])
 
     for color in ALL_COLORS:
-        for start in range(1, 14):
-            for end in range(start + 2, 14):
-                run_values = list(range(start, end + 1))
-                options_per_value = []
+        for start in range(1, 12):
+            for length in range(3, MAX_NEW_RUN + 1):
+                if start + length - 1 <= 13:
+                    add("run", [(v, color) for v in range(start, start + length)])
 
-                for value in run_values:
-                    real_options = by_color_value.get((color, value), [])
-                    options = list(real_options)
+    # Longer runs that are already on the board (or grow from them), so they
+    # can stay in one piece.
+    for tile_set in game_state.board:
+        real = [t for t in tile_set.tiles if not t.is_joker]
+        if len(tile_set.tiles) < 3 or not real or len({t.color for t in real}) != 1:
+            continue
+        values = [t.value for t in real]
+        color = real[0].color.value
+        for start in range(1, min(values) + 1):
+            first_end = max(max(values), start + max(len(tile_set.tiles), MAX_NEW_RUN + 1) - 1)
+            for end in range(first_end, 14):
+                add("run", [(v, color) for v in range(start, end + 1)])
 
-                    if total_jokers_available > 0:
-                        options.append(None)
-
-                    if not options:
-                        break
-
-                    options_per_value.append((value, options))
-
-                if len(options_per_value) != len(run_values):
-                    continue
-
-                option_lists = [options for _, options in options_per_value]
-
-                for combo in cartesian_product(option_lists):
-                    real_instances = [item for item in combo if item is not None]
-                    joker_count = sum(1 for item in combo if item is None)
-
-                    if joker_count > total_jokers_available:
-                        continue
-
-                    if not has_unique_tile_ids(real_instances):
-                        continue
-
-                    tiles = []
-                    tile_ids = []
-                    joker_assignments = []
-
-                    for index, selected in enumerate(combo):
-                        value = run_values[index]
-
-                        if selected is None:
-                            joker_tile = Tile(
-                                value=value,
-                                color=color,
-                                is_joker=True,
-                            )
-                            tiles.append(joker_tile)
-                            joker_assignments.append(
-                                {
-                                    "value": value,
-                                    "color": color,
-                                    "type": "run",
-                                }
-                            )
-                        else:
-                            tiles.append(selected.tile)
-                            tile_ids.append(selected.id)
-
-                    candidates.append(
-                        CandidateSet(
-                            id=f"run_{counter}",
-                            tile_ids=tile_ids,
-                            tiles=tiles,
-                            joker_count=joker_count,
-                            joker_assignments=joker_assignments,
-                        )
-                    )
-                    counter += 1
-
-    return candidates
+    return list(candidates)
 
 
-def has_unique_tile_ids(instances: List[TileInstance]) -> bool:
-    ids = [instance.id for instance in instances]
-    return len(ids) == len(set(ids))
+def keep_board_bonus(problem, game_state, candidates, x):
+    """Among equally good solutions, prefer the ones that keep board sets together."""
+    matches = {}
+    for index, tile_set in enumerate(game_state.board):
+        real = count_types(tile_set.tiles)
+        jokers = len(tile_set.tiles) - sum(real.values())
+        for i, c in enumerate(candidates):
+            tiles = c.real_tiles()
+            if len(c.jokers) >= jokers and all(tiles[k] >= n for k, n in real.items()):
+                exact = len(c.slots) == len(tile_set.tiles) and len(c.jokers) == jokers
+                score = 2 * len(tile_set.tiles) + (1 if exact else 0)
+                y = pulp.LpVariable(f"keep_{index}_{i}", cat="Binary")
+                matches.setdefault(index, []).append((i, score, y))
+
+    by_candidate = {}
+    for index, options in matches.items():
+        problem += pulp.lpSum(y for _, _, y in options) <= 1, f"keep_once_{index}"
+        for i, _, y in options:
+            by_candidate.setdefault(i, []).append(y)
+    for i, ys in by_candidate.items():
+        problem += pulp.lpSum(ys) <= x[i], f"keep_needs_set_{i}"
+
+    return pulp.lpSum(score * y for options in matches.values() for _, score, y in options)
 
 
-def cartesian_product(lists):
-    if not lists:
-        return [[]]
-
-    result = [[]]
-
-    for current_list in lists:
-        new_result = []
-
-        for prefix in result:
-            for item in current_list:
-                new_result.append(prefix + [item])
-
-        result = new_result
-
-    return result
-
-
-def count_rack_real_tiles(
-    candidate: CandidateSet,
-    tile_by_id: Dict[str, TileInstance],
-) -> int:
-    return sum(
-        1
-        for tile_id in candidate.tile_ids
-        if tile_by_id[tile_id].source == "rack"
+def merge_new_runs(chosen, game_state):
+    """Join back-to-back runs (1-3 + 4-6), but never touch sets already on the board."""
+    old = Counter(
+        tuple(sorted(count_types(s.tiles).items())) for s in game_state.board
     )
+    kept, loose = [], []
+    for c in chosen:
+        key = tuple(sorted(c.real_tiles().items()))
+        if old[key] > 0:
+            old[key] -= 1
+            kept.append(c)
+        else:
+            loose.append(c)
+
+    runs = sorted((c for c in loose if c.kind == "run"), key=lambda c: (c.slots[0][1], c.slots[0][0]))
+    merged = []
+    while runs:
+        current = runs.pop(0)
+        while True:
+            last_value, color = current.slots[-1]
+            following = next((r for r in runs if r.slots[0] == (last_value + 1, color)), None)
+            if following is None:
+                break
+            runs.remove(following)
+            offset = len(current.slots)
+            current = CandidateSet(
+                "run",
+                current.slots + following.slots,
+                current.jokers + tuple(j + offset for j in following.jokers),
+            )
+        merged.append(current)
+
+    return kept + [c for c in loose if c.kind == "group"] + merged
 
 
 def sort_tiles(tiles: List[Tile]) -> List[Tile]:
